@@ -8,9 +8,13 @@
 //
 // Profit lock: once window fills >= 10 and equity net of a conservative
 // exit-fee estimate reaches the lock line, sell everything to cash and
-// never trade again. The lock is two-phase (locking -> locked), both
-// persisted, so a restart mid-exit finishes the exit instead of resuming
-// normal trading, and a restart after the lock stays in cash forever.
+// never trade again — but only when the final-commit tagged ratio after
+// the exit sells would still clear 82%; while the ratio is unsafe the
+// lock is delayed (never latched) and normal trading/rotation continue
+// so more final-tagged orders can dilute the pre-final ones. The lock
+// is two-phase (locking -> locked), both persisted, so a restart
+// mid-exit finishes the exit instead of resuming normal trading, and a
+// restart after the lock stays in cash forever.
 //
 // Usage: CT_API_KEY=... RACE_COMMIT8=<8 hex> node bot.mjs [--once|--dry-run]
 // Optional env: PREDICTED_API_URL, PREDICTED_HANDLE, BOT_STATE (state file
@@ -22,11 +26,15 @@ import {
   ASSETS,
   LIMITS,
   targetWeights,
+  nextBrakeState,
   sliceTrade,
   rotationTrade,
   orderTag,
   buysAllowed,
   shouldLockProfit,
+  profitLockReady,
+  lockRatioSafe,
+  plannedExitSells,
   estimateExitFee,
   isStalePrice,
 } from "./strategy.mjs";
@@ -78,6 +86,9 @@ function loadState() {
     locking: false,
     lockEquity: null,
     windowFills: 0,
+    finalTaggedOrders: 0, // accepted orders tagged with the running commit
+    acceptedTotal: null, // scorer snapshot orders_accepted, once read
+    brakeHalved: false, // soft-brake hysteresis state
   };
 }
 
@@ -182,6 +193,14 @@ async function placeOrder(state, symbol, usd, price, qtyOverride = null) {
   };
   const reply = await api("/v1/orders", { method: "POST", body: JSON.stringify(order) });
   const placed = reply.order || reply;
+  // The final-tag counter only moves once the venue has accepted the
+  // order — a rejected send must not inflate the lock ratio. A reply
+  // with no status field still means the POST succeeded.
+  const status = String(placed.status || "accepted").toLowerCase();
+  if (["accepted", "filled", "partially_filled", "open", "new"].includes(status)) {
+    state.finalTaggedOrders = (state.finalTaggedOrders || 0) + 1;
+    saveState(state);
+  }
   log("order", {
     tag,
     symbol,
@@ -232,8 +251,11 @@ async function cycle(state) {
     if (Number.isFinite(gates.window_fills)) state.windowFills = gates.window_fills;
     if (Number.isFinite(gates.orders_accepted)) {
       state.ordersSent = Math.max(state.ordersSent, gates.orders_accepted);
+      state.acceptedTotal = gates.orders_accepted;
     }
   }
+  // Soft-brake hysteresis, persisted so a restart cannot reset the band.
+  state.brakeHalved = nextBrakeState(Boolean(state.brakeHalved), drawdown);
   saveState(state);
 
   const series = {};
@@ -245,7 +267,7 @@ async function cycle(state) {
     prices[symbol] = feed.closes[feed.closes.length - 1];
     stale[symbol] = isStalePrice(feed.lastStartMs, Date.now());
   }
-  const targets = targetWeights(series, drawdown);
+  const targets = targetWeights(series, drawdown, state.brakeHalved);
   const plan = ASSETS.map((symbol) => {
     const pos = positionInfo(positions, symbol, prices[symbol]);
     const targetUsd = targets[symbol] * equity;
@@ -267,6 +289,9 @@ async function cycle(state) {
     buysAllowed: canBuy,
     ordersSent: state.ordersSent,
     windowFills: state.windowFills,
+    finalTaggedOrders: state.finalTaggedOrders || 0,
+    acceptedTotal: state.acceptedTotal ?? null,
+    brakeHalved: Boolean(state.brakeHalved),
     taggedOrders: gates?.tagged_orders ?? null,
     locked: Boolean(state.locked),
     locking: Boolean(state.locking),
@@ -296,12 +321,38 @@ async function cycle(state) {
   }
   // Profit lock, phase 1: persist the intent BEFORE selling, so a crash
   // or restart can only finish the exit, never resume normal trading.
+  // Ratio guard first: if equity is ready but the post-exit tagged
+  // ratio would fall under 82%, delay — do NOT latch locking — and fall
+  // through to rotation/rebalance so final-tagged orders keep accruing.
+  const plannedSells = plannedExitSells(plan);
+  const ratioInput = {
+    finalTagged: state.finalTaggedOrders || 0,
+    acceptedTotal: state.acceptedTotal,
+    plannedExitSells: plannedSells,
+  };
+  if (
+    profitLockReady({
+      windowFills: state.windowFills,
+      equity,
+      grossPositionUsd: grossUsd,
+      locked: false,
+    }) &&
+    !lockRatioSafe(ratioInput)
+  ) {
+    log("profit_lock_delayed_ratio", {
+      equity: Math.round(equity),
+      finalTagged: ratioInput.finalTagged,
+      acceptedTotal: ratioInput.acceptedTotal,
+      plannedExitSells: plannedSells,
+    });
+  }
   if (
     shouldLockProfit({
       windowFills: state.windowFills,
       equity,
       grossPositionUsd: grossUsd,
       locked: false,
+      ...ratioInput,
     })
   ) {
     state.locking = true;
@@ -344,13 +395,19 @@ async function cycle(state) {
     return;
   }
 
-  for (const step of plan) {
+  // Sells run first and are never blocked by the order budget or the
+  // buy cooldown: a drawdown brake that cannot sell is not a brake.
+  // (Profit-lock exits already bypass both via exitToCash above, and
+  // rotation never runs while locking/locked because those branches
+  // return before it.) Only buys respect maxOrders and pacing.
+  const orderedPlan = [...plan].sort((a, b) => a.tradeUsd - b.tradeUsd);
+  for (const step of orderedPlan) {
     if (step.tradeUsd === 0) continue;
-    if (state.ordersSent >= LIMITS.maxOrders) {
-      log("order_budget_reached");
-      return;
-    }
     if (step.tradeUsd > 0) {
+      if (state.ordersSent >= LIMITS.maxOrders) {
+        log("order_budget_reached");
+        continue;
+      }
       if (!canBuy) continue; // endgame: no new risk in the final hour
       if (step.stale) {
         log("buy_skipped_stale_price", { symbol: step.symbol });
@@ -368,12 +425,19 @@ async function cycle(state) {
 }
 
 const state = loadState();
-// New submitted commit => new tag series from 1. Total accepted orders,
-// peak equity and the lock flag are deliberately NOT reset.
+// New submitted commit => new tag series from 1, and the final-tag
+// counter resets with it (only the final commit's tags count). Total
+// accepted orders, peak equity and the lock flag are NOT reset.
 if (!DRY && state.commit8 !== COMMIT8) {
   log("commit_changed_counter_reset", { from: state.commit8, to: COMMIT8, ordersSent: state.ordersSent });
   state.counter = 0;
+  state.finalTaggedOrders = 0;
   state.commit8 = COMMIT8;
+  saveState(state);
+} else if (!Number.isFinite(state.finalTaggedOrders)) {
+  // State written before this counter existed, same commit: every tag
+  // already sent under this commit was accepted in practice.
+  state.finalTaggedOrders = state.counter || 0;
   saveState(state);
 }
 log("start", {

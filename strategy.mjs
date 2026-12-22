@@ -18,11 +18,13 @@ export const LIMITS = {
   sliceUsd: 650, // most one order may move, per asset per cycle
   minOrderUsd: 220, // below this, fees/spread eat the point of trading
   softDrawdown: 0.0015, // trim targets in half past this equity drawdown
+  softBrakeBand: 0.0005, // hysteresis: halved brake releases 0.05% below soft
   hardDrawdown: 0.003, // flatten targets to starters past this
   maxOrders: 44, // whole-race order budget, well inside any sane cap
-  rotationUntilOrders: 20, // fill insurance runs while accepted orders < this
+  rotationUntilOrders: 24, // fill insurance runs while accepted orders < this
   profitLockEquity: 100015, // cash out and stop for good at/above this equity
   profitLockMinFills: 10, // ...but only once the min-fills gate is already met
+  lockTaggedRatioMin: 0.82, // ...and only when final-commit tags stay >=82%
   exitFeeRate: 0.002, // conservative exit cost vs the venue's ~0.1% fee
 };
 
@@ -72,10 +74,22 @@ export function trendScore(closes) {
   return score;
 }
 
+// Hysteresis for the halve brake: it engages past the soft drawdown line
+// but only releases once drawdown falls a full band below that line, so
+// equity hovering right at 0.15% cannot flip targets halved/full every
+// cycle and churn orders. The caller persists the returned flag.
+export function nextBrakeState(wasHalved, drawdown) {
+  if (wasHalved) return drawdown > LIMITS.softDrawdown - LIMITS.softBrakeBand;
+  return drawdown > LIMITS.softDrawdown;
+}
+
 // Target weight per asset (fraction of equity). Long-only spot: a negative
 // trend means "hold the starter", never a short. Weights are inverse-vol
 // scaled so the calmest trending asset carries the most risk budget.
-export function targetWeights(seriesByAsset, drawdown = 0) {
+// brakeHalved carries the hysteresis state; null derives it statelessly
+// from drawdown alone (the pre-hysteresis behaviour).
+export function targetWeights(seriesByAsset, drawdown = 0, brakeHalved = null) {
+  const halved = brakeHalved === null ? drawdown > LIMITS.softDrawdown : brakeHalved;
   const raw = {};
   let totalRaw = 0;
   for (const asset of ASSETS) {
@@ -87,7 +101,7 @@ export function targetWeights(seriesByAsset, drawdown = 0) {
   }
   let budget = LIMITS.grossBudget;
   if (drawdown > LIMITS.hardDrawdown) budget = 0;
-  else if (drawdown > LIMITS.softDrawdown) budget *= 0.5;
+  else if (halved) budget *= 0.5;
 
   const targets = {};
   for (const asset of ASSETS) {
@@ -99,7 +113,7 @@ export function targetWeights(seriesByAsset, drawdown = 0) {
   }
   // The soft brake must bite even when one asset sits at its cap, so it
   // scales the finished targets rather than only shrinking the budget.
-  if (drawdown > LIMITS.softDrawdown && drawdown <= LIMITS.hardDrawdown) {
+  if (halved && drawdown <= LIMITS.hardDrawdown) {
     for (const asset of ASSETS) {
       targets[asset] = Math.max(LIMITS.starterWeight, targets[asset] * 0.5);
     }
@@ -160,10 +174,47 @@ export function estimateExitFee(grossPositionUsd) {
   return Math.max(0, grossPositionUsd) * LIMITS.exitFeeRate;
 }
 
-export function shouldLockProfit({ windowFills, equity, grossPositionUsd, locked }) {
+// The scorer's tagged gate counts ONLY orders tagged with the final
+// submitted commit, so locking early is dangerous twice over: the exit
+// sells end trading, freezing whatever tagged ratio exists at that
+// moment. The lock may therefore fire only when the ratio AFTER the
+// planned exit sells still clears 82% (a margin over the 80% gate):
+//   (finalTagged + plannedExitSells) / (acceptedTotal + plannedExitSells)
+// finalTagged counts accepted orders carrying the running commit's tag;
+// acceptedTotal is the scorer snapshot's orders_accepted; the planned
+// sells are the open positions the exit would actually send.
+export function plannedExitSells(plan) {
+  const open = plan.filter((p) => p.currentUsd > 10).length;
+  return Math.min(3, open);
+}
+
+export function lockRatioSafe({ finalTagged, acceptedTotal, plannedExitSells: planned }) {
+  if (![finalTagged, acceptedTotal, planned].every(Number.isFinite)) return false;
+  const sells = Math.min(3, Math.max(0, planned));
+  const denominator = acceptedTotal + sells;
+  if (denominator <= 0) return false;
+  return (finalTagged + sells) / denominator >= LIMITS.lockTaggedRatioMin;
+}
+
+// Equity/fills half of the lock decision, split out so the runner can
+// log "ready but ratio-unsafe, delaying" instead of silently skipping.
+export function profitLockReady({ windowFills, equity, grossPositionUsd, locked }) {
   if (locked) return false;
   if (windowFills < LIMITS.profitLockMinFills) return false;
   return equity - estimateExitFee(grossPositionUsd) >= LIMITS.profitLockEquity;
+}
+
+export function shouldLockProfit({
+  windowFills,
+  equity,
+  grossPositionUsd,
+  locked,
+  finalTagged,
+  acceptedTotal,
+  plannedExitSells: planned,
+}) {
+  if (!profitLockReady({ windowFills, equity, grossPositionUsd, locked })) return false;
+  return lockRatioSafe({ finalTagged, acceptedTotal, plannedExitSells: planned });
 }
 
 // Endgame: the race scores each split's close_equity / end_equity, i.e.
