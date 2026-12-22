@@ -1,7 +1,18 @@
 // Offline acceptance checks: tagging, nonce shape, allocation caps,
 // slicing, and the endgame clock. Run: node test.mjs
 import assert from "node:assert/strict";
-import { ASSETS, LIMITS, targetWeights, sliceTrade, rotationTrade, orderTag, endgameScale } from "./strategy.mjs";
+import {
+  ASSETS,
+  LIMITS,
+  targetWeights,
+  sliceTrade,
+  rotationTrade,
+  orderTag,
+  buysAllowed,
+  shouldLockProfit,
+  estimateExitFee,
+  isStalePrice,
+} from "./strategy.mjs";
 import { bindNonce } from "./bind.mjs";
 
 // Order tags match the race format and reject bad inputs.
@@ -31,9 +42,14 @@ const gross = Object.values(targets).reduce((a, b) => a + b, 0);
 assert.ok(gross <= LIMITS.grossBudget + ASSETS.length * LIMITS.starterWeight, "gross bounded");
 
 // Drawdown brakes: soft halves the budget, hard leaves only starters.
-const soft = targetWeights(series, LIMITS.softDrawdown + 0.001);
+// Thresholds are tight (0.15% / 0.3%) because gamma=10 hates drawdown.
+assert.equal(LIMITS.softDrawdown, 0.0015);
+assert.equal(LIMITS.hardDrawdown, 0.003);
+const calm = targetWeights(series, 0.0014);
+assert.equal(calm["BTC-USD"], targets["BTC-USD"], "below soft brake: untouched");
+const soft = targetWeights(series, LIMITS.softDrawdown + 0.0005);
 assert.ok(soft["BTC-USD"] < targets["BTC-USD"], "soft brake trims");
-const hard = targetWeights(series, LIMITS.hardDrawdown + 0.001);
+const hard = targetWeights(series, LIMITS.hardDrawdown + 0.0005);
 assert.equal(hard["BTC-USD"], LIMITS.starterWeight, "hard brake flattens to starter");
 
 // Slicing: small gaps ignored, buys capped, sells may move faster.
@@ -53,16 +69,34 @@ const quietPlan = ASSETS.map((symbol) => ({
 assert.equal(rotationTrade(quietPlan, 3, 60, 0)?.tradeUsd, 260);
 assert.equal(rotationTrade(quietPlan, 4, 60, 0)?.tradeUsd, -260);
 assert.equal(rotationTrade(quietPlan, 3, 10, 0), null, "too soon");
-assert.equal(rotationTrade(quietPlan, 16, 60, 0), null, "fills already enough");
+assert.ok(rotationTrade(quietPlan, 19, 60, 0), "rotation still runs at 19 orders");
+assert.equal(rotationTrade(quietPlan, 20, 60, 0), null, "rotation stops at 20 orders");
 assert.equal(rotationTrade(quietPlan, 3, 60, 0.01), null, "drawdown blocks rotation");
 const busyPlan = quietPlan.map((p, i) => (i === 0 ? { ...p, tradeUsd: 400 } : p));
 assert.equal(rotationTrade(busyPlan, 3, 60, 0), null, "real rebalance wins");
 
-// Endgame clock.
+// Profit lock: needs the fills gate met AND equity net of the
+// conservative exit fee at/above the lock line; never re-triggers.
+assert.equal(estimateExitFee(10000), 20);
+assert.equal(shouldLockProfit({ windowFills: 9, equity: 100100, grossPositionUsd: 9000, locked: false }), false, "fills gate first");
+assert.equal(shouldLockProfit({ windowFills: 10, equity: 100014, grossPositionUsd: 0, locked: false }), false, "below lock line");
+assert.equal(shouldLockProfit({ windowFills: 10, equity: 100030, grossPositionUsd: 9000, locked: false }), false, "exit fee eats the margin");
+assert.equal(shouldLockProfit({ windowFills: 10, equity: 100040, grossPositionUsd: 9000, locked: false }), true, "net of fees clears the line");
+assert.equal(shouldLockProfit({ windowFills: 25, equity: 100500, grossPositionUsd: 0, locked: true }), false, "already locked stays locked");
+
+// Endgame: positions are marked to market at the close, so no forced
+// liquidation — only new buys stop in the final hour.
 const end = Date.parse("2026-12-23T12:00:00Z");
-assert.equal(endgameScale(end - 3 * 3600e3, end), 1);
-assert.equal(endgameScale(end - 45 * 60e3, end), 0.85);
-assert.equal(endgameScale(end - 20 * 60e3, end), 0.5);
-assert.equal(endgameScale(end - 5 * 60e3, end), 0);
+assert.equal(buysAllowed(end - 3 * 3600e3, end), true);
+assert.equal(buysAllowed(end - 61 * 60e3, end), true);
+assert.equal(buysAllowed(end - 59 * 60e3, end), false);
+assert.equal(buysAllowed(end - 5 * 60e3, end), false);
+
+// Stale-price guard: live hourly candle is at most ~1h old.
+const now = end;
+assert.equal(isStalePrice(now - 30 * 60e3, now), false);
+assert.equal(isStalePrice(now - 129 * 60e3, now), false);
+assert.equal(isStalePrice(now - 131 * 60e3, now), true);
+assert.equal(isStalePrice(NaN, now), true);
 
 console.log("all acceptance checks passed");

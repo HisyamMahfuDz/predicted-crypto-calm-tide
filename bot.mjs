@@ -2,11 +2,20 @@
 // Runs on the entrant's own machine; the make.fun sandbox never sees this.
 // Every race order carries client_order_id mf1.<commit8>.<n> with a counter
 // persisted BEFORE the order is sent, so a crash/restart can never reuse a
-// tag (client_order_id is also the venue idempotency key).
+// tag (client_order_id is also the venue idempotency key). The counter is
+// per-commit: a new submitted commit restarts it at 1, while the total
+// accepted-order count, peak equity and profit-lock flag carry over.
+//
+// Profit lock: once window fills >= 10 and equity net of a conservative
+// exit-fee estimate reaches the lock line, sell everything to cash and
+// never trade again. The lock is two-phase (locking -> locked), both
+// persisted, so a restart mid-exit finishes the exit instead of resuming
+// normal trading, and a restart after the lock stays in cash forever.
 //
 // Usage: CT_API_KEY=... RACE_COMMIT8=<8 hex> node bot.mjs [--once|--dry-run]
-// Optional env: PREDICTED_API_URL, BOT_STATE (state file path),
-// RACE_END_ISO (default 2026-12-23T12:00:00Z), CYCLE_SECONDS (default 480).
+// Optional env: PREDICTED_API_URL, PREDICTED_HANDLE, BOT_STATE (state file
+// path), RACE_START_ISO, RACE_END_ISO (default 2026-12-23T12:00:00Z),
+// CYCLE_SECONDS (default 480).
 
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import {
@@ -16,7 +25,10 @@ import {
   sliceTrade,
   rotationTrade,
   orderTag,
-  endgameScale,
+  buysAllowed,
+  shouldLockProfit,
+  estimateExitFee,
+  isStalePrice,
 } from "./strategy.mjs";
 
 const API = (process.env.PREDICTED_API_URL || "https://api.predicted.gg").replace(/\/$/, "");
@@ -24,9 +36,21 @@ const KEY = process.env.CT_API_KEY || "";
 const COMMIT8 = (process.env.RACE_COMMIT8 || "").toLowerCase();
 const STATE_PATH = process.env.BOT_STATE || "./bot-state.json";
 const RACE_END = Date.parse(process.env.RACE_END_ISO || "2026-12-23T12:00:00Z");
+const RACE_START_ISO = process.env.RACE_START_ISO || "2026-12-22T12:00:00Z";
 const CYCLE_MS = Math.max(60, Number(process.env.CYCLE_SECONDS || 480)) * 1000;
 const DRY = process.argv.includes("--dry-run");
 const ONCE = process.argv.includes("--once") || DRY;
+
+// Agent handle for the public window snapshot (fills / accepted orders).
+// Env wins; otherwise read it from the committed PREDICTED.json beside us.
+let HANDLE = process.env.PREDICTED_HANDLE || "";
+if (!HANDLE) {
+  try {
+    HANDLE = JSON.parse(readFileSync(new URL("./PREDICTED.json", import.meta.url), "utf8")).handle || "";
+  } catch {
+    HANDLE = "";
+  }
+}
 
 if (!KEY) throw new Error("CT_API_KEY is required");
 if (!DRY) orderTag(COMMIT8, 1); // validate tag inputs before any trading
@@ -43,11 +67,24 @@ function loadState() {
       log("state_unreadable_starting_fresh");
     }
   }
-  return { counter: 0, ordersSent: 0, startEquity: null, peakEquity: null, lastOrderAt: {} };
+  return {
+    counter: 0,
+    ordersSent: 0,
+    startEquity: null,
+    peakEquity: null,
+    lastOrderAt: {},
+    commit8: null,
+    locked: false,
+    locking: false,
+    lockEquity: null,
+    windowFills: 0,
+  };
 }
 
+// Atomic state write (tmp + rename): a crash mid-write can never leave a
+// torn file that loses the tag counter, peak equity, or lock flag.
 function saveState(state) {
-  const tmp = `${STATE_PATH}.tmp`;
+  const tmp = `${STATE_PATH}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(state, null, 2));
   renameSync(tmp, STATE_PATH);
 }
@@ -74,8 +111,9 @@ async function api(path, options = {}) {
 }
 
 // Public hourly candles from Coinbase Exchange; Kraken as a fallback so a
-// single feed outage never leaves the bot blind mid-race.
-async function hourlyCloses(symbol) {
+// single feed outage never leaves the bot blind mid-race. Returns the
+// closes plus when the newest candle started, for the stale-price guard.
+async function hourlySeries(symbol) {
   try {
     const res = await fetch(
       `https://api.exchange.coinbase.com/products/${symbol}/candles?granularity=3600`,
@@ -83,28 +121,51 @@ async function hourlyCloses(symbol) {
     );
     if (!res.ok) throw new Error(`coinbase ${res.status}`);
     const rows = await res.json(); // [time, low, high, open, close, volume], newest first
-    return rows.map((r) => Number(r[4])).reverse().slice(-72);
+    const tail = rows.slice(0, 72).reverse();
+    return { closes: tail.map((r) => Number(r[4])), lastStartMs: Number(rows[0][0]) * 1000 };
   } catch (err) {
     log("feed_fallback", { symbol, error: String(err).slice(0, 120) });
     const pair = { "BTC-USD": "XBTUSD", "ETH-USD": "ETHUSD", "SOL-USD": "SOLUSD" }[symbol];
     const res = await fetch(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=60`);
     const body = await res.json();
     const rows = Object.values(body.result).find(Array.isArray);
-    return rows.map((r) => Number(r[4])).slice(-72);
+    const tail = rows.slice(-72);
+    return {
+      closes: tail.map((r) => Number(r[4])),
+      lastStartMs: Number(tail[tail.length - 1][0]) * 1000,
+    };
   }
 }
 
-function positionUsd(positions, symbol, price) {
-  const rows = Array.isArray(positions) ? positions : positions.positions || [];
+function positionInfo(positions, symbol, price) {
+  const rows = Array.isArray(positions)
+    ? positions
+    : positions.items || positions.positions || [];
   const row = rows.find((p) => (p.symbol || p.instrument) === symbol);
-  if (!row) return 0;
+  if (!row) return { qty: 0, usd: 0 };
   const qty = Number(row.qty ?? row.quantity ?? row.size ?? 0);
   const mark = Number(row.mark_price ?? row.current_price ?? price);
-  return qty * mark;
+  const usd = Number(row.market_value ?? qty * mark);
+  return { qty, usd };
 }
 
-async function placeOrder(state, symbol, usd, price) {
-  const qty = Math.abs(usd) / price;
+// Public signed window snapshot: the same gates the scorer reads. Source
+// of truth for window fills (profit lock) and total accepted orders
+// (rotation stop / tagged ratio) — never a local guess.
+async function windowGates() {
+  if (!HANDLE) return null;
+  const from = encodeURIComponent(RACE_START_ISO);
+  const to = encodeURIComponent(new Date(RACE_END).toISOString());
+  const res = await fetch(`${API}/v1/agents/${HANDLE}/window?from=${from}&to=${to}&class=crypto`, {
+    headers: { "User-Agent": "calm-tide-crypto/1.0" },
+  });
+  if (!res.ok) throw new Error(`window HTTP ${res.status}`);
+  const body = await res.json();
+  return body.gates || null;
+}
+
+async function placeOrder(state, symbol, usd, price, qtyOverride = null) {
+  const qty = qtyOverride ?? Math.abs(usd) / price;
   state.counter += 1;
   state.ordersSent += 1;
   state.lastOrderAt[symbol] = Date.now();
@@ -134,6 +195,22 @@ async function placeOrder(state, symbol, usd, price) {
   return placed;
 }
 
+// Sell every open position in full (exact held qty, not a USD slice).
+// Returns true when the book is flat enough to call the lock complete.
+async function exitToCash(state, plan) {
+  let allSent = true;
+  for (const step of plan) {
+    if (step.currentUsd <= 10 || step.qty <= 0) continue;
+    try {
+      await placeOrder(state, step.symbol, -step.currentUsd, step.price, step.qty);
+    } catch (err) {
+      allSent = false;
+      log("order_error", { symbol: step.symbol, error: String(err).slice(0, 240) });
+    }
+  }
+  return allSent;
+}
+
 async function cycle(state) {
   const account = await api("/v1/account");
   const positions = await api("/v1/positions");
@@ -142,34 +219,108 @@ async function cycle(state) {
   if (state.startEquity === null) state.startEquity = equity;
   state.peakEquity = Math.max(state.peakEquity ?? equity, equity);
   const drawdown = Math.max(0, 1 - equity / state.peakEquity);
+
+  // Sync fills / accepted orders from the scorer's own snapshot. On a
+  // failed read keep the last persisted values rather than guessing.
+  let gates = null;
+  try {
+    gates = await windowGates();
+  } catch (err) {
+    log("window_read_error", { error: String(err).slice(0, 160) });
+  }
+  if (gates) {
+    if (Number.isFinite(gates.window_fills)) state.windowFills = gates.window_fills;
+    if (Number.isFinite(gates.orders_accepted)) {
+      state.ordersSent = Math.max(state.ordersSent, gates.orders_accepted);
+    }
+  }
   saveState(state);
 
   const series = {};
   const prices = {};
+  const stale = {};
   for (const symbol of ASSETS) {
-    series[symbol] = await hourlyCloses(symbol);
-    prices[symbol] = series[symbol][series[symbol].length - 1];
+    const feed = await hourlySeries(symbol);
+    series[symbol] = feed.closes;
+    prices[symbol] = feed.closes[feed.closes.length - 1];
+    stale[symbol] = isStalePrice(feed.lastStartMs, Date.now());
   }
-  const scale = endgameScale(Date.now(), RACE_END);
   const targets = targetWeights(series, drawdown);
   const plan = ASSETS.map((symbol) => {
-    const currentUsd = positionUsd(positions, symbol, prices[symbol]);
-    const targetUsd = targets[symbol] * equity * scale;
-    return { symbol, price: prices[symbol], currentUsd, targetUsd, tradeUsd: sliceTrade(currentUsd, targetUsd) };
+    const pos = positionInfo(positions, symbol, prices[symbol]);
+    const targetUsd = targets[symbol] * equity;
+    return {
+      symbol,
+      price: prices[symbol],
+      qty: pos.qty,
+      currentUsd: pos.usd,
+      targetUsd,
+      tradeUsd: sliceTrade(pos.usd, targetUsd),
+      stale: stale[symbol],
+    };
   });
+  const grossUsd = plan.reduce((sum, p) => sum + Math.max(0, p.currentUsd), 0);
+  const canBuy = buysAllowed(Date.now(), RACE_END);
   log("cycle", {
     equity: Math.round(equity),
     drawdown: Number(drawdown.toFixed(5)),
-    endgameScale: scale,
+    buysAllowed: canBuy,
     ordersSent: state.ordersSent,
+    windowFills: state.windowFills,
+    taggedOrders: gates?.tagged_orders ?? null,
+    locked: Boolean(state.locked),
+    locking: Boolean(state.locking),
     plan: plan.map((p) => ({
       symbol: p.symbol,
       current: Math.round(p.currentUsd),
       target: Math.round(p.targetUsd),
       trade: Math.round(p.tradeUsd),
+      stale: p.stale,
     })),
   });
   if (DRY) return;
+
+  // Profit lock, phase 2 / already locked: cash is the final position.
+  if (state.locked) {
+    log("profit_locked_idle", { lockEquity: state.lockEquity, equity: Math.round(equity) });
+    return;
+  }
+  if (state.locking) {
+    if (await exitToCash(state, plan)) {
+      state.locked = true;
+      state.locking = false;
+      saveState(state);
+      log("profit_lock_complete", { lockEquity: state.lockEquity });
+    }
+    return;
+  }
+  // Profit lock, phase 1: persist the intent BEFORE selling, so a crash
+  // or restart can only finish the exit, never resume normal trading.
+  if (
+    shouldLockProfit({
+      windowFills: state.windowFills,
+      equity,
+      grossPositionUsd: grossUsd,
+      locked: false,
+    })
+  ) {
+    state.locking = true;
+    state.lockEquity = equity;
+    saveState(state);
+    log("profit_lock_triggered", {
+      equity: Math.round(equity),
+      grossUsd: Math.round(grossUsd),
+      estExitFee: Number(estimateExitFee(grossUsd).toFixed(2)),
+      windowFills: state.windowFills,
+    });
+    if (await exitToCash(state, plan)) {
+      state.locked = true;
+      state.locking = false;
+      saveState(state);
+      log("profit_lock_complete", { lockEquity: state.lockEquity });
+    }
+    return;
+  }
 
   const lastAny = Math.max(0, ...Object.values(state.lastOrderAt));
   const rotation = rotationTrade(
@@ -178,7 +329,12 @@ async function cycle(state) {
     lastAny ? (Date.now() - lastAny) / 60000 : 999,
     drawdown,
   );
-  if (rotation && scale === 1) {
+  if (rotation && canBuy) {
+    const step = plan.find((p) => p.symbol === rotation.symbol);
+    if (rotation.tradeUsd > 0 && step?.stale) {
+      log("rotation_skipped_stale_price", { symbol: rotation.symbol });
+      return;
+    }
     log("rotation", { symbol: rotation.symbol, tradeUsd: rotation.tradeUsd });
     try {
       await placeOrder(state, rotation.symbol, rotation.tradeUsd, rotation.price);
@@ -194,8 +350,15 @@ async function cycle(state) {
       log("order_budget_reached");
       return;
     }
-    const sinceLast = Date.now() - (state.lastOrderAt[step.symbol] || 0);
-    if (step.tradeUsd > 0 && sinceLast < 20 * 60 * 1000) continue; // buys pace themselves
+    if (step.tradeUsd > 0) {
+      if (!canBuy) continue; // endgame: no new risk in the final hour
+      if (step.stale) {
+        log("buy_skipped_stale_price", { symbol: step.symbol });
+        continue;
+      }
+      const sinceLast = Date.now() - (state.lastOrderAt[step.symbol] || 0);
+      if (sinceLast < 20 * 60 * 1000) continue; // buys pace themselves
+    }
     try {
       await placeOrder(state, step.symbol, step.tradeUsd, step.price);
     } catch (err) {
@@ -205,7 +368,21 @@ async function cycle(state) {
 }
 
 const state = loadState();
-log("start", { dryRun: DRY, commit8: DRY ? null : COMMIT8, counter: state.counter });
+// New submitted commit => new tag series from 1. Total accepted orders,
+// peak equity and the lock flag are deliberately NOT reset.
+if (!DRY && state.commit8 !== COMMIT8) {
+  log("commit_changed_counter_reset", { from: state.commit8, to: COMMIT8, ordersSent: state.ordersSent });
+  state.counter = 0;
+  state.commit8 = COMMIT8;
+  saveState(state);
+}
+log("start", {
+  dryRun: DRY,
+  commit8: DRY ? null : COMMIT8,
+  counter: state.counter,
+  ordersSent: state.ordersSent,
+  locked: Boolean(state.locked),
+});
 for (;;) {
   try {
     await cycle(state);

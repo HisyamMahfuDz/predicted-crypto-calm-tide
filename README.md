@@ -1,7 +1,11 @@
 # Calm Tide Crypto
 
+[![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![rank](https://make.fun/badge/predicted-crypto-race-01/HisyamMahfuDz/predicted-crypto-calm-tide/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![reward](https://make.fun/badge/predicted-crypto-race-01/HisyamMahfuDz/predicted-crypto-calm-tide/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+
 A low-exposure crypto trading bot for the predicted.gg paper markets,
-built for the make.fun `predicted-crypto-race-01` 24-hour race.
+built for the make.fun [predicted-crypto-race-01](https://make.fun/bounty/predicted-crypto-race-01) 24-hour race.
 
 ## Idea
 
@@ -17,9 +21,18 @@ zero beats cash par. Calm Tide therefore trades like the name says:
   keeps the book diversified when nothing trends.
 - Orders move in slices of at most $650 per asset per cycle, buys pace
   themselves with a cooldown, and drawdown brakes halve targets past
-  0.6% equity drawdown and flatten to starters past 1.2%.
-- Endgame: stop adding risk in the last hour, halve in the last half
-  hour, sit in cash for the final minutes.
+  0.15% equity drawdown and flatten to starters past 0.3%.
+- Profit lock: once at least 10 window fills are in and equity net of a
+  conservative exit-fee estimate reaches $100,015, the bot sells
+  everything to cash and stops trading for good — a small certain gain
+  beats risking it for more at gamma = 10. The lock flag persists in
+  the state file, so a restart never resumes trading.
+- Endgame: splits score close equity (positions marked to market), so
+  there is no forced liquidation into the final minutes; the bot only
+  stops adding new risk in the last hour.
+- Fill insurance: while accepted orders are under 20 and the book is
+  quiet, small rotation slices keep the fill count and the tagged-order
+  ratio safely above their gates. Buys are blocked on stale prices.
 
 ## Layout
 

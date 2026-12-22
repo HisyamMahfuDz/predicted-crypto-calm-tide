@@ -17,9 +17,13 @@ export const LIMITS = {
   starterWeight: 0.0035, // diversified toe-hold per asset, trend or not
   sliceUsd: 650, // most one order may move, per asset per cycle
   minOrderUsd: 220, // below this, fees/spread eat the point of trading
-  softDrawdown: 0.006, // trim targets in half past this equity drawdown
-  hardDrawdown: 0.012, // flatten targets to starters past this
+  softDrawdown: 0.0015, // trim targets in half past this equity drawdown
+  hardDrawdown: 0.003, // flatten targets to starters past this
   maxOrders: 44, // whole-race order budget, well inside any sane cap
+  rotationUntilOrders: 20, // fill insurance runs while accepted orders < this
+  profitLockEquity: 100015, // cash out and stop for good at/above this equity
+  profitLockMinFills: 10, // ...but only once the min-fills gate is already met
+  exitFeeRate: 0.002, // conservative exit cost vs the venue's ~0.1% fee
 };
 
 export function ema(values, period) {
@@ -121,7 +125,7 @@ export function sliceTrade(currentUsd, targetUsd) {
 // adding to the strongest asset and trimming the weakest, always inside
 // a tight band around target so exposure never drifts into a real bet.
 export function rotationTrade(plan, ordersSent, minutesSinceAnyOrder, drawdown) {
-  if (ordersSent >= 16) return null;
+  if (ordersSent >= LIMITS.rotationUntilOrders) return null;
   if (minutesSinceAnyOrder < 35) return null;
   if (drawdown > LIMITS.softDrawdown) return null;
   if (plan.some((p) => p.tradeUsd !== 0)) return null;
@@ -147,13 +151,34 @@ export function orderTag(commit8, counter) {
   return `mf1.${commit8}.${counter}`;
 }
 
-// Endgame clock, all UTC: stop adding risk in the last hour, halve in the
-// last half hour, and sit in cash for the final minutes so the closing
-// split is not decided by a last-tick wobble.
-export function endgameScale(nowMs, raceEndMs) {
-  const minutesLeft = (raceEndMs - nowMs) / 60000;
-  if (minutesLeft <= 12) return 0;
-  if (minutesLeft <= 30) return 0.5;
-  if (minutesLeft <= 60) return 0.85;
-  return 1;
+// Profit lock. MPPM gamma=10 rewards a small certain gain over a coin
+// flip for more, so once the min-fills gate is met and equity net of a
+// conservative exit-fee estimate clears the lock line, the right move is
+// to sell everything to cash and never trade again: cash cannot draw
+// down, and every extra round trip only pays fees to risk the gain.
+export function estimateExitFee(grossPositionUsd) {
+  return Math.max(0, grossPositionUsd) * LIMITS.exitFeeRate;
+}
+
+export function shouldLockProfit({ windowFills, equity, grossPositionUsd, locked }) {
+  if (locked) return false;
+  if (windowFills < LIMITS.profitLockMinFills) return false;
+  return equity - estimateExitFee(grossPositionUsd) >= LIMITS.profitLockEquity;
+}
+
+// Endgame: the race scores each split's close_equity / end_equity, i.e.
+// open positions are marked to market at the close, so there is no need
+// to liquidate into the final minutes and pay exit fees on the whole
+// book. The only endgame rule left is to stop ADDING risk in the last
+// hour; existing positions ride to the mark, and the drawdown brakes
+// and profit lock may still sell.
+export function buysAllowed(nowMs, raceEndMs) {
+  return raceEndMs - nowMs > 60 * 60000;
+}
+
+// A price feed whose newest hourly candle started over two hours ago is
+// stale (the live candle is at most ~1h old); never buy on stale prices.
+export function isStalePrice(lastCandleStartMs, nowMs) {
+  if (!Number.isFinite(lastCandleStartMs)) return true;
+  return nowMs - lastCandleStartMs > 130 * 60000;
 }
